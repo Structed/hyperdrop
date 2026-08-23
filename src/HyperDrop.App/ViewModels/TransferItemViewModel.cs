@@ -37,6 +37,7 @@ public sealed partial class TransferItemViewModel : ObservableObject
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(CanCancel))]
     [NotifyPropertyChangedFor(nameof(CanRetry))]
+    [NotifyPropertyChangedFor(nameof(CanDismiss))]
     [NotifyPropertyChangedFor(nameof(IsFailed))]
     [NotifyPropertyChangedFor(nameof(IsCompleted))]
     private TransferState _state;
@@ -59,6 +60,9 @@ public sealed partial class TransferItemViewModel : ObservableObject
     public bool CanCancel => !State.IsTerminal();
 
     public bool CanRetry => State is TransferState.Failed or TransferState.Cancelled;
+
+    /// <summary>A finished row can be taken off the list, however it finished.</summary>
+    public bool CanDismiss => State.IsTerminal();
 
     public bool IsFailed => State is TransferState.Failed;
 
