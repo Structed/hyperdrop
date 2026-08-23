@@ -349,6 +349,15 @@ public sealed partial class MainViewModel : ObservableObject, IAsyncDisposable
     }
 
     [RelayCommand]
+    private void DismissItem(TransferItemViewModel? item)
+    {
+        if (item is not null)
+        {
+            _queue.Remove(item.Id);
+        }
+    }
+
+    [RelayCommand]
     private void CancelAll() => _queue.CancelAll();
 
     [RelayCommand]

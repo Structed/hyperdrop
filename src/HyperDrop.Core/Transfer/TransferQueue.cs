@@ -69,7 +69,9 @@ public sealed class TransferQueue : IAsyncDisposable
     /// <summary>Raised once the queue drains, carrying the totals for the batch just finished.</summary>
     public event EventHandler<TransferBatchSummary>? BatchCompleted;
 
-    /// <summary>Raised when items are removed by <see cref="ClearCompleted"/>.</summary>
+    /// <summary>
+    /// Raised when items are removed by <see cref="Remove"/> or <see cref="ClearCompleted"/>.
+    /// </summary>
     public event EventHandler<IReadOnlyList<string>>? ItemsRemoved;
 
     public IReadOnlyList<TransferSnapshot> Snapshot()
@@ -124,7 +126,7 @@ public sealed class TransferQueue : IAsyncDisposable
             job = _jobs.FirstOrDefault(candidate => candidate.Id == id);
         }
 
-        job?.Cancellation.Cancel();
+        job?.RequestCancel();
     }
 
     public void CancelAll()
@@ -137,7 +139,7 @@ public sealed class TransferQueue : IAsyncDisposable
 
         foreach (var job in jobs)
         {
-            job.Cancellation.Cancel();
+            job.RequestCancel();
         }
     }
 
@@ -172,16 +174,47 @@ public sealed class TransferQueue : IAsyncDisposable
         }
     }
 
+    /// <summary>Drops one finished item from the list.</summary>
+    /// <remarks>
+    /// Only terminal items can be removed. A queued job is still sitting in the channel and a
+    /// running one is mid-copy, so dropping either would orphan its progress reports and leave
+    /// the pending count out of step with the worker.
+    /// </remarks>
+    /// <returns><c>true</c> when the item existed and was finished, otherwise <c>false</c>.</returns>
+    public bool Remove(string id)
+    {
+        lock (_sync)
+        {
+            var index = _jobs.FindIndex(job => job.Id == id);
+            if (index < 0 || !_jobs[index].State.IsTerminal())
+            {
+                return false;
+            }
+
+            _jobs[index].Cancellation.Dispose();
+            _jobs.RemoveAt(index);
+        }
+
+        ItemsRemoved?.Invoke(this, [id]);
+        return true;
+    }
+
     public void ClearCompleted()
     {
         List<string> removed;
 
         lock (_sync)
         {
-            removed = _jobs
+            var completed = _jobs
                 .Where(job => job.State == TransferState.Completed)
-                .Select(job => job.Id)
                 .ToList();
+
+            removed = completed.Select(job => job.Id).ToList();
+
+            foreach (var job in completed)
+            {
+                job.Cancellation.Dispose();
+            }
 
             _jobs.RemoveAll(job => job.State == TransferState.Completed);
         }
@@ -495,6 +528,22 @@ public sealed class TransferQueue : IAsyncDisposable
         public string? Remedy { get; set; }
 
         public CancellationTokenSource Cancellation { get; private set; } = new();
+
+        /// <summary>
+        /// Cancels the job, tolerating a token source that has already been disposed by
+        /// <see cref="Reset"/> or by the job being removed from the queue.
+        /// </summary>
+        public void RequestCancel()
+        {
+            try
+            {
+                Cancellation.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+                // The job was reset or removed between the lookup and this call.
+            }
+        }
 
         public void Reset()
         {

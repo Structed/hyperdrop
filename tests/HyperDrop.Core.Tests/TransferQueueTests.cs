@@ -245,6 +245,125 @@ public sealed class TransferQueueTests
     }
 
     [Fact]
+    public async Task Remove_DropsAFailedItemAndAnnouncesIt()
+    {
+        var copier = new FakeGuestFileCopier
+        {
+            OnCopy = (request, _) => Path.GetFileName(request.SourcePath) == "bad.txt"
+                ? throw new HyperDropException("nope")
+                : Task.CompletedTask,
+        };
+
+        await using var queue = new TransferQueue(_ => copier);
+
+        await RunBatchAsync(queue, [Item("good.txt"), Item("bad.txt")]);
+
+        var failed = queue.Snapshot().Single(snapshot => snapshot.State == TransferState.Failed);
+
+        var removed = new List<string>();
+        queue.ItemsRemoved += (_, ids) => removed.AddRange(ids);
+
+        Assert.True(queue.Remove(failed.Id));
+
+        Assert.Equal([failed.Id], removed);
+        var remaining = Assert.Single(queue.Snapshot());
+        Assert.Equal(TransferState.Completed, remaining.State);
+    }
+
+    [Fact]
+    public async Task Remove_DropsACompletedItem()
+    {
+        var copier = new FakeGuestFileCopier();
+        await using var queue = new TransferQueue(_ => copier);
+
+        await RunBatchAsync(queue, [Item("done.txt")]);
+
+        Assert.True(queue.Remove(queue.Snapshot().Single().Id));
+        Assert.Empty(queue.Snapshot());
+    }
+
+    [Fact]
+    public async Task Remove_DropsACancelledItem()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var copier = new FakeGuestFileCopier
+        {
+            OnCopy = async (_, token) =>
+            {
+                started.TrySetResult();
+                await Task.Delay(System.Threading.Timeout.Infinite, token);
+            },
+        };
+
+        await using var queue = new TransferQueue(_ => copier);
+
+        var completion = WaitForBatchAsync(queue);
+        var added = queue.Enqueue([Item("slow.bin")], Target);
+
+        await started.Task.WaitAsync(Timeout);
+        queue.Cancel(added[0].Id);
+        await completion;
+
+        Assert.True(queue.Remove(added[0].Id));
+        Assert.Empty(queue.Snapshot());
+    }
+
+    [Fact]
+    public async Task Remove_IgnoresItemsThatHaveNotFinished()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        var copier = new FakeGuestFileCopier
+        {
+            OnCopy = async (_, token) =>
+            {
+                started.TrySetResult();
+                await release.Task.WaitAsync(token);
+            },
+        };
+
+        await using var queue = new TransferQueue(_ => copier);
+
+        var completion = WaitForBatchAsync(queue);
+        var added = queue.Enqueue([Item("running.bin"), Item("waiting.bin")], Target);
+
+        await started.Task.WaitAsync(Timeout);
+
+        var removed = new List<string>();
+        queue.ItemsRemoved += (_, ids) => removed.AddRange(ids);
+
+        // The first is mid-copy and the second is still sitting in the channel. Dropping either
+        // would orphan its progress reports and desync the pending count.
+        Assert.False(queue.Remove(added[0].Id));
+        Assert.False(queue.Remove(added[1].Id));
+
+        Assert.Empty(removed);
+        Assert.Equal(2, queue.Snapshot().Count);
+
+        release.TrySetResult();
+        await completion;
+    }
+
+    [Fact]
+    public async Task Remove_IgnoresAnUnknownId()
+    {
+        var copier = new FakeGuestFileCopier();
+        await using var queue = new TransferQueue(_ => copier);
+
+        await RunBatchAsync(queue, [Item("done.txt")]);
+
+        var removed = new List<string>();
+        queue.ItemsRemoved += (_, ids) => removed.AddRange(ids);
+
+        Assert.False(queue.Remove("not-a-real-id"));
+
+        Assert.Empty(removed);
+        Assert.Single(queue.Snapshot());
+    }
+
+    [Fact]
     public async Task Progress_ReportsBytesAndReachesTheFullSize()
     {
         var copier = new FakeGuestFileCopier();
